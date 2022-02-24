@@ -1,8 +1,8 @@
-from mwax_mover import mwax_mover, mwax_command
 import os
 import queue
 import time
 import threading
+from mwax_mover import mwax_mover, mwax_command
 
 
 class QueueWorker(object):
