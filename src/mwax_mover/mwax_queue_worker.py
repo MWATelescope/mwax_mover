@@ -1,3 +1,4 @@
+"""Module for the QueueWorker class"""
 import os
 import queue
 import time
@@ -6,6 +7,8 @@ from mwax_mover import mwax_mover, mwax_command
 
 
 class QueueWorker(object):
+    """This class represents a worker process, processing items off a queue"""
+
     # Either pass an event handler or pass an executable path to run
     #
     # requeue_to_eoq_on_failure: if work fails, True  = requeue to back of
@@ -18,7 +21,7 @@ class QueueWorker(object):
     def __init__(
         self,
         label: str,
-        q,
+        q: queue.Queue,
         executable_path,
         log,
         event_handler,
@@ -55,6 +58,7 @@ class QueueWorker(object):
         self.event = threading.Event()
 
     def start(self):
+        """Start working on the queue"""
         self.logger.info(f"QueueWorker {self.label} starting...")
         self._running = True
         self.current_item = None
@@ -136,14 +140,17 @@ class QueueWorker(object):
                         return
 
     def pause(self, paused: bool):
+        """Pause the processing"""
         self._paused = paused
 
     def stop(self):
+        """Stop the queue worker"""
         self._running = False
         # cancel a wait if we are in one
         self.event.set()
 
     def run_command(self, filename: str) -> bool:
+        """Execute a command"""
         command = f"{self._executable_path}"
 
         # Substitute the filename into the command
@@ -157,6 +164,7 @@ class QueueWorker(object):
         return mwax_command.run_command_ext(self.logger, command, -1, 60, True)
 
     def get_status(self) -> dict:
+        """Return the status as a dictionary"""
         return {
             "Unix timestamp": time.time(),
             "current": self.current_item,
