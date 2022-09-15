@@ -1,15 +1,19 @@
-from mwax_mover import mwax_mover, utils
+"""Module to watch a folder for file events and add file to a queue"""
+import os
+import queue
+import time
 import inotify.constants
 import inotify.adapters
-import os
-import time
+from mwax_mover import mwax_mover, utils
 
 
 class Watcher(object):
+    """Class that watches a directory and adds files to a queue"""
+
     def __init__(
         self,
         path: str,
-        q,
+        dest_queue: queue.Queue,
         pattern: str,
         log,
         mode,
@@ -17,12 +21,12 @@ class Watcher(object):
         exclude_pattern=None,
     ):
         self.logger = log
-        self.i = None
+        self.inotify_tree = None
         self.recursive = recursive
         self.mode = mode
         self.path = path
         self.watching = False
-        self.q = q
+        self.dest_queue = dest_queue
         self.pattern = pattern  # must be ".ext" or ".*"
         self.exclude_pattern = exclude_pattern  # Can be None or ".ext"
 
@@ -41,18 +45,21 @@ class Watcher(object):
             raise FileNotFoundError(self.path)
 
     def start(self):
+        """Begins watching the directory"""
         if self.recursive:
             self.logger.info(
                 f"Watcher starting on {self.path}/*{self.pattern} and all"
                 " subdirectories..."
             )
-            self.i = inotify.adapters.InotifyTree(self.path, mask=self.mask)
+            self.inotify_tree = inotify.adapters.InotifyTree(
+                self.path, mask=self.mask
+            )
         else:
             self.logger.info(
                 f"Watcher starting on {self.path}/*{self.pattern}..."
             )
-            self.i = inotify.adapters.Inotify()
-            self.i.add_watch(self.path, mask=self.mask)
+            self.inotify_tree = inotify.adapters.Inotify()
+            self.inotify_tree.add_watch(self.path, mask=self.mask)
 
         if self.exclude_pattern:
             self.logger.info(
@@ -64,16 +71,18 @@ class Watcher(object):
         self.do_watch_loop()
 
     def stop(self):
+        """Stop watching the directory"""
         self.logger.info(f"Watcher stopping on {self.path}/*{self.pattern}...")
 
         self.watching = False
 
         if self.recursive:
-            self.i = None
+            self.inotify_tree = None
         else:
-            self.i.remove_watch(self.path)
+            self.inotify_tree.remove_watch(self.path)
 
     def do_watch_loop(self):
+        """ "Initiate watching"""
         # If we're in NEW or RENAME mode, then scan the folder once we have
         # enqueued any waiting items
         if (
@@ -86,13 +95,15 @@ class Watcher(object):
                 self.path,
                 self.pattern,
                 self.recursive,
-                self.q,
+                self.dest_queue,
                 self.exclude_pattern,
             )
 
         while self.watching:
-            for event in self.i.event_gen(timeout_s=0.1, yield_nones=False):
-                (header, types, path, filename) = event
+            for event in self.inotify_tree.event_gen(
+                timeout_s=0.1, yield_nones=False
+            ):
+                (header, _, path, filename) = event
 
                 # check event is one we care about
                 if header.mask | self.mask == self.mask:
@@ -104,16 +115,15 @@ class Watcher(object):
                         1
                     ] != self.exclude_pattern:
                         dest_filename = os.path.join(path, filename)
-                        self.q.put(dest_filename)
+                        self.dest_queue.put(dest_filename)
                         self.logger.info(
                             f"{dest_filename} added to queue"
-                            f" ({self.q.qsize()})"
+                            f" ({self.dest_queue.qsize()})"
                         )
 
     def get_status(self) -> dict:
-        total_bytes, used_bytes, free_bytes = utils.get_disk_space_bytes(
-            self.path
-        )
+        """Returns a dictionary describing status of this watcher"""
+        _, used_bytes, free_bytes = utils.get_disk_space_bytes(self.path)
 
         return {
             "Unix timestamp": time.time(),
