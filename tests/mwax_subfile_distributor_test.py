@@ -1,7 +1,7 @@
-#
-# This is to test if MWAXSubfileDistributor correctly reads the tonnes of
-# config correctly from a "correlator" config file.
-#
+"""
+This is to test if MWAXSubfileDistributor correctly reads the tonnes of
+config correctly from a "correlator" config file.
+"""
 import os
 from mwax_mover.mwax_subfile_distributor import MWAXSubfileDistributor
 
@@ -9,16 +9,19 @@ TEST_BASE_PATH = "tests/mock_mwax"
 
 
 def get_base_path() -> str:
+    """Utility function to get the base path for these tests"""
     return os.path.join(os.getcwd(), TEST_BASE_PATH)
 
 
 def check_and_make_dir(path):
+    """If dir does not exist, make it"""
     if not os.path.exists(path):
         print(f"{path} not found. Creating {path}")
         os.mkdir(path)
 
 
 def setup_correaltor_test():
+    """Gets the correlator tests ready"""
     # Setup dirs first!
     # Make the base dir
     base_dir = get_base_path()
@@ -78,6 +81,7 @@ def setup_correaltor_test():
 
 
 def test_correlator_config_file():
+    """Tests that SubfileDistributor reads a correlator config file ok"""
     # Setup all the paths
     setup_correaltor_test()
 
@@ -92,7 +96,7 @@ def test_correlator_config_file():
     msd.hostname = "test_server"
 
     # Determine config file location
-    config_filename = "tests/correlator_test.cfg"
+    config_filename = "tests/mwax_subfile_distributor_test.cfg"
 
     # Call to read config <-- this is what we're testing!
     msd.initialise(config_filename)
