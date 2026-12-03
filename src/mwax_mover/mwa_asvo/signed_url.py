@@ -1,5 +1,6 @@
 """Reading and downloading an MWA ASVO signed URL.
 
+extract_filename_from_mwa_asvo_signed_url() gets the file name from a signed URL.
 parse_signed_url() reads the observation ID, the job ID and the kind of download from the tar file
 name in the URL (``<obs_id>_<job_id>_vis.tar`` for raw visibilities, ``<obs_id>_<job_id>_ms.tar`` for
 CASA measurement sets). download_signed_url() downloads the URL over HTTP, with retries. A signed URL
@@ -15,8 +16,6 @@ from enum import Enum
 from urllib.parse import urlparse
 
 import requests
-
-from mwax_mover.mwa_asvo.giant_squid import extract_filename_from_mwa_asvo_signed_url
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +69,30 @@ class SignedUrlExpiredError(NonRetryableDownloadError):
 
 class DownloadNotFoundError(NonRetryableDownloadError):
     """The file is not there (HTTP 404)."""
+
+
+def extract_filename_from_mwa_asvo_signed_url(url: str) -> str:
+    """Extract the filename from an MWA ASVO presigned URL.
+
+    Parses the URL path component and returns the final path segment,
+    ignoring any query string parameters (e.g. AWSAccessKeyId, Signature,
+    Expires).
+
+    Args:
+        url: A presigned URL in the format:
+            https://projects.pawsey.org.au/mwa-asvo/<filename>?<query>
+
+    Returns:
+        The filename portion of the URL path, e.g. '1066827928_1045138_vis.tar'.
+
+    Raises:
+        ValueError: If the URL path contains no filename component.
+    """
+    path = urlparse(url).path  # '/mwa-asvo/1066827928_1045138_vis.tar'
+    filename = os.path.basename(path)  # '1066827928_1045138_vis.tar'
+    if not filename:
+        raise ValueError(f"Could not extract filename from URL: {url}")
+    return filename
 
 
 def parse_signed_url(url: str) -> SignedUrlInfo:

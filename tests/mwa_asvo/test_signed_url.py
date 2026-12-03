@@ -15,11 +15,31 @@ from mwax_mover.mwa_asvo.signed_url import (
     SignedUrlKind,
     _proxies_for,
     download_signed_url,
+    extract_filename_from_mwa_asvo_signed_url,
     parse_signed_url,
 )
 
 BASE = "https://projects.pawsey.org.au/mwa-asvo"
 QUERY = "?AWSAccessKeyId=abc&Signature=xyz&Expires=1700000000"
+
+
+# ---------------------------------------------------------------------------
+# extract_filename_from_mwa_asvo_signed_url (moved from test_giant_squid.py)
+# ---------------------------------------------------------------------------
+
+
+def test_get_filename_from_url():
+    filename_in_url = (
+        "https://projects.pawsey org au/mwa-asvo/1444927824_1021186_vis.tar"
+        "?AWSAccessKeyId=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+        "&Signature=YYYYYYYYYYYYYYYYY%3D&Expires=1777533409"
+    )
+
+    assert extract_filename_from_mwa_asvo_signed_url(filename_in_url) == "1444927824_1021186_vis.tar"
+
+    no_filename_url = "https://something.com"
+    with pytest.RaisesExc(Exception):
+        extract_filename_from_mwa_asvo_signed_url(no_filename_url)
 
 
 # ---------------------------------------------------------------------------
