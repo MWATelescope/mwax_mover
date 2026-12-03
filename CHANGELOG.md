@@ -1,5 +1,14 @@
 # Changelog
 
+# 2.3.0 3-Dec-2026
+
+* Calvin (issue #57): `mwax_calvin_controller` and `mwax_calvin_processor` use the giant-squid Python library (`mwa-giant-squid` 3.0.x) for MWA ASVO, not the `giant-squid` binary. The result of each request comes from the library's typed exceptions and the server's error codes, not from the output of the binary. The binary is no longer needed. The API key is still read from the `MWA_ASVO_API_KEY` environment variable. `mwax_calvin_controller` quits at start-up if it is not set.
+* Calvin: MWA ASVO errors with the codes `DB_CONNECTION_FAILED`, `DB_QUERY_FAILED` or `INTERNAL_ERROR`, a request with no reply, and a non-MWA ASVO reply with HTTP 429 or 5xx are transient. The controller tries a list or submit request 4 times (waits of 10, 20 and 40 s). If it still fails, the calibration request is not failed: the next loop tries it again. Before this change, any error with an error code failed the request. `OUTAGE_IN_PROGRESS` and `EXT_SERVICE_UNAVAILABLE` are an outage, as before.
+* Calvin: if MWA ASVO already has the same download job (`JOB_ALREADY_SUBMITTED`), the controller uses that job. If that job cannot be used (it is in error, cancelled, or its download links have expired), the controller submits the job again with `allow_resubmit`. A tracked job that is completed but whose download links have expired fails its calibration request. Before this change, such a job stayed tracked.
+* Calvin: the processor download keeps the tar file, retries a failing transfer and resumes a partial file (in the library). An expired or missing MWA ASVO job is not retried, as before.
+* **Config change (controller):** in `[giant squid]`, `giant_squid_binary_path`, `giant_squid_list_timeout_seconds` and `giant_squid_submitvis_timeout_seconds` are no longer used. The new optional key `api_timeout_seconds` (default 60) is the time limit for one MWA ASVO API request.
+* **Config change (processor):** in `[giant squid]`, `giant_squid_binary_path` is no longer used. The new optional key `api_timeout_seconds` (default 60) is the time limit for one MWA ASVO API request. In a download it is the longest wait for the next data. In `[downloading]`, the new optional key `mwaasvo_download_retry_seconds` (default 900) is how long the library retries a failing download. `mwax_calvin_processor` no longer uses `mwaasvo_download_obs_timeout`, but keep it: `mwax_dl_conv_cal_image` still needs it.
+
 # 2.2.0 24-Nov-2026
 
 * mwax: VDIF header fixes (issue #55): `RA` and `DEC` are now `RAJ` and `DECJ`, written in sexagesimal (`hh:mm:ss.ss` and `dd:mm:ss.ss`). `TSAMP` is now in microseconds (e.g. `0.7812500`), not seconds. Also updated the MWAX VDIF headers to include the beamformer version.

@@ -83,7 +83,6 @@ def obs_metafits_path(obs_id: int | str) -> str:
 STUB_BIN_FILENAMES = (
     "mwax_stats",
     "mwax_beamformer",
-    "giant-squid",
     "birli",
     "hyperdrive",
     "wsclean",

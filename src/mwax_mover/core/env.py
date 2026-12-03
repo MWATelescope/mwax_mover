@@ -5,13 +5,16 @@ running_under_pytest() detects whether the current process is a test run;
 _available_memory_bytes() is a best-effort estimate of memory available to
 this process (checking cgroup limits before node-wide free memory), used
 by calvin.plots.gains to budget concurrent page-rendering workers;
-is_ram_backed() says whether a directory is on a RAM-backed file system (e.g. tmpfs).
+is_ram_backed() says whether a directory is on a RAM-backed file system (e.g. tmpfs);
+scoped_env_vars() sets environment variables only inside a with block.
 """
 
 import logging
 import os
 import socket
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,33 @@ def get_hostname() -> str:
     split_hostname = hostname.split(".")[0]
 
     return split_hostname.lower()
+
+
+@contextmanager
+def scoped_env_vars(env_vars: dict[str, str]) -> Generator[None]:
+    """
+    Set environment variables inside a with block, and restore them after it.
+
+    A variable that was not set before the block is removed after it. Use this
+    when a library reads the environment only at one point (for example when it
+    builds an HTTP client), and the rest of the process must not see the values.
+
+    Args:
+        env_vars: The names and values to set.
+
+    Yields:
+        None. The variables are set while the block runs.
+    """
+    saved: dict[str, str | None] = {name: os.environ.get(name) for name in env_vars}
+    os.environ.update(env_vars)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def running_under_pytest() -> bool:

@@ -179,7 +179,10 @@ METAFITS_KEY_EXPOSURE = "EXPOSURE"
 # with the key string typed out separately at each site. See
 # docs/CONSTANTS_CLEANUP.md 1.7.
 CONFIG_KEY_LOG_LEVEL = "log_level"
-CONFIG_KEY_GIANT_SQUID_BINARY_PATH = "giant_squid_binary_path"
+# [giant squid] api_timeout_seconds: the time limit, in seconds, for one MWA ASVO API
+# request of the giant-squid library (controller and processor). Optional: the
+# default is the library's DEFAULT_API_TIMEOUT.
+CONFIG_KEY_GIANT_SQUID_API_TIMEOUT_SECONDS = "api_timeout_seconds"
 CONFIG_KEY_HIGH_PRIORITY_CORRELATOR_PROJECTIDS = "high_priority_correlator_projectids"
 CONFIG_KEY_HIGH_PRIORITY_VCS_PROJECTIDS = "high_priority_vcs_projectids"
 CONFIG_KEY_ARCHIVE_COMMAND_TIMEOUT_SEC = "archive_command_timeout_sec"

@@ -1,50 +1,45 @@
-"""Helper classes for managing MWA ASVO download jobs via the giant-squid CLI.
+"""Helper classes for managing MWA ASVO download jobs with the giant-squid library.
 
-MWAASVOHelper maintains a list of in-flight MWA ASVO jobs, submitting new download
-requests via giant-squid submitvis and polling their status via giant-squid list.
-MWAASVOJob tracks a single job including its state, request IDs, submission
-timestamp, and download URL. MWAASVOJobState enumerates the possible ASVO job
-states. Typed exceptions are raised for outages and duplicate submissions.
+MWAASVOHelper keeps a list of in-flight MWA ASVO jobs. It submits new visibility download
+jobs and gets their states with an mwa_giant_squid.MwaAsvoClient. MWAASVOJob tracks one
+job: its state, request IDs, submission time and download URL.
 
-Moved here from calvin/asvo.py, alongside mwa_asvo/giant_squid.py (the
-lower-level run_giant_squid CLI wrapper and its exceptions this module
-builds on), consolidating all MWA-ASVO-related code into one package.
+Errors are the giant-squid library's exceptions. Use mwa_asvo.errors to find out if one
+is an outage or a transient error.
 """
 
-import json
 import logging
-import re
 import threading
 from datetime import UTC, datetime
-from enum import Enum
 
-from mwax_mover.mwa_asvo.giant_squid import (
-    GiantSquidJobAlreadyExistsException,
-    GiantSquidMWAASVOOutageException,
-    GiantSquidOutputParseError,
-    run_giant_squid,
+import mwa_giant_squid as gs
+
+from mwax_mover.mwa_asvo.client import (
+    MWA_ASVO_RETRY_ATTEMPTS,
+    MWA_ASVO_RETRY_INITIAL_WAIT_SECONDS,
+    MWA_ASVO_RETRY_JITTER_SECONDS,
+    call_with_retry,
+    create_client,
 )
+from mwax_mover.mwa_asvo.errors import is_job_already_submitted, is_outage
 
 logger = logging.getLogger(__name__)
 
+# The job states of an MWA ASVO job that is finished: it will not change state again.
+FINISHED_JOB_STATES = frozenset({gs.JobState.Completed, gs.JobState.Error, gs.JobState.Cancelled})
 
-class MWAASVOJobState(Enum):
-    """The states an MWA ASVO job can be in, as reported by giant-squid."""
+# The job states of an existing job that a new submission of the same job can use instead.
+# A Completed job can be used only if its download links have not expired.
+REUSABLE_JOB_EXCLUDED_STATES = frozenset({gs.JobState.Error, gs.JobState.Cancelled})
 
-    Queued = "Queued"
-    Waitcal = "WaitCal"
-    Staging = "Staging"
-    Staged = "Staged"
-    Preparing = "Preparing"
-    Downloading = "Downloading"
-    Preprocessing = "Preprocessing"
-    Imaging = "Imaging"
-    Delivering = "Delivering"
-    Ready = "Ready"
-    Error = "Error"
-    Expired = "Expired"
-    Cancelled = "Cancelled"
-    Unknown = "Unknown"  # not a real ASVO status but a good default
+# The state text of a job whose state is not known yet.
+UNKNOWN_JOB_STATE_TEXT = "unknown"
+
+# Calvin downloads the visibilities from Acacia.
+CALVIN_DELIVERY = gs.DeliveryDestination.Acacia
+
+# The key of the delivery destination in MwaAsvoJob.job_params.
+JOB_PARAMS_DELIVERY_KEY = "delivery"
 
 
 class MWAASVOJob:
@@ -69,7 +64,13 @@ class MWAASVOJob:
 
         self.obs_id = obs_id
         self.job_id = job_id
-        self.job_state = MWAASVOJobState.Unknown
+        # None until MWA ASVO tells us the state
+        self.job_state: gs.JobState | None = None
+        # True if the job is Completed but its download links have expired
+        self.is_expired: bool = False
+        # For a job in the Error state: the server's error message and code
+        self.error_text: str | None = None
+        self.error_code: int | None = None
         self.submitted_datetime: datetime
         self.download_error_datetime: datetime | None = None
         self.download_error_message: str | None = None
@@ -89,6 +90,19 @@ class MWAASVOJob:
     def __repr__(self):
         return f"{self.get_status()}"
 
+    def state_text(self) -> str:
+        """Get the job state as text, as giant-squid list shows it.
+
+        Returns:
+            The state (for example "queued", "completed (ready)" or "completed (expired)"),
+            or "unknown" if the state is not known yet.
+        """
+        if self.job_state is None:
+            return UNKNOWN_JOB_STATE_TEXT
+        if self.job_state == gs.JobState.Completed:
+            return f"{self.job_state} ({'expired' if self.is_expired else 'ready'})"
+        return str(self.job_state)
+
     def elapsed_time_seconds(self) -> int:
         """Get the number of seconds between now and the submission time.
 
@@ -106,11 +120,16 @@ class MWAASVOJob:
         Returns:
             A bool indicating if the job is in progress (i.e. not complete or failed)
         """
-        return (
-            self.job_state != MWAASVOJobState.Cancelled
-            and self.job_state != MWAASVOJobState.Error
-            and self.job_state != MWAASVOJobState.Ready
-        )
+        return self.job_state not in FINISHED_JOB_STATES
+
+    def is_ready(self) -> bool:
+        """Is the job ready to download?
+
+        Returns:
+            True if the job is Completed, its download links have not expired, and it
+            has a download URL.
+        """
+        return self.job_state == gs.JobState.Completed and not self.is_expired and self.download_url is not None
 
     def get_status(self) -> dict:
         """Get the current status of the job as a dictionary.
@@ -122,7 +141,7 @@ class MWAASVOJob:
         return {
             "job_id": str(self.job_id),
             "obs_id": str(self.obs_id),
-            "state": str(self.job_state.value),
+            "state": self.state_text(),
             "bulk": str(self.bulk_request),
             "MWA ASVO Job submitted": (
                 self.submitted_datetime.strftime("%Y-%m-%d %H:%M:%S") if self.submitted_datetime else ""
@@ -137,26 +156,63 @@ class MWAASVOJob:
         }
 
 
+def get_acacia_download_url(job: gs.MwaAsvoJob) -> str | None:
+    """Get the Acacia download URL of an MWA ASVO job.
+
+    Args:
+        job: The job, from the giant-squid library.
+
+    Returns:
+        The URL of the first Acacia file of the job, or None if the job has none.
+    """
+    if job.product is None:
+        return None
+    for job_file in job.product.files:
+        if job_file.type == CALVIN_DELIVERY and job_file.url is not None:
+            return job_file.url
+    return None
+
+
+def is_reusable_job(job: gs.MwaAsvoJob) -> bool:
+    """Can a new submission of the same Calvin download job use this existing job?
+
+    Args:
+        job: An existing job, from the giant-squid library.
+
+    Returns:
+        True if the job is delivered to Acacia, is not in Error or Cancelled state, and
+        is not a Completed job whose download links have expired.
+    """
+    if job.job_params.get(JOB_PARAMS_DELIVERY_KEY) != str(CALVIN_DELIVERY):
+        return False
+    if job.job_state in REUSABLE_JOB_EXCLUDED_STATES:
+        return False
+    return not job.is_expired
+
+
 class MWAASVOHelper:
     """
-    This class is the main helper to allow the CalvinProcessor to interact with MWA ASVO
-    via the giant-squid CLI
+    This class is the main helper to allow the CalvinController to interact with MWA ASVO
+    via the giant-squid library
     """
 
     def __init__(self):
         """Initialize the MWA ASVO helper instance.
 
-        Sets up configuration variables for giant-squid execution and initializes
-        the job tracking list.
+        The client is made when it is first needed, so that a failed login does not stop
+        the controller at start-up. The next request tries the login again.
         """
-        # Where is giant-squid binary?
-        self.path_to_giant_squid_binary: str = ""
+        # The time limit, in seconds, for one MWA ASVO API request
+        self.api_timeout_seconds: float = gs.DEFAULT_API_TIMEOUT
 
-        # How many seconds do we wait when executing giant-squid list
-        self.giant_squid_list_timeout_seconds: int = 0
+        # The retry of requests that fail with a transient error. See call_with_retry().
+        self.retry_attempts: int = MWA_ASVO_RETRY_ATTEMPTS
+        self.retry_initial_wait_seconds: float = MWA_ASVO_RETRY_INITIAL_WAIT_SECONDS
+        self.retry_jitter_seconds: float = MWA_ASVO_RETRY_JITTER_SECONDS
 
-        # How many seconds do we wait when executing giant-squid submit-vis
-        self.giant_squid_submitvis_timeout_seconds: int = 0
+        # The MWA ASVO client. None until it is first needed.
+        self.client: gs.MwaAsvoClient | None = None
+        self.client_lock = threading.Lock()
 
         # List of Jobs and obs_ids the helper is keeping track of
         self.current_asvo_jobs: list[MWAASVOJob] = []
@@ -164,23 +220,56 @@ class MWAASVOHelper:
 
         self.mwa_asvo_outage_datetime: datetime | None = None
 
-    def initialise(
-        self,
-        path_to_giant_squid_binary: str,
-        giant_squid_list_timeout_seconds: int,
-        giant_squid_submitvis_timeout_seconds: int,
-    ):
+    def initialise(self, api_timeout_seconds: float):
         """Initialize the helper with configuration parameters.
 
         Args:
-            path_to_giant_squid_binary: Path to the giant-squid executable.
-            giant_squid_list_timeout_seconds: Timeout for giant-squid list commands.
-            giant_squid_submitvis_timeout_seconds: Timeout for giant-squid submit-vis commands.
+            api_timeout_seconds: The time limit, in seconds, for one MWA ASVO API request.
         """
-        # Set class variables
-        self.path_to_giant_squid_binary = path_to_giant_squid_binary
-        self.giant_squid_list_timeout_seconds = giant_squid_list_timeout_seconds
-        self.giant_squid_submitvis_timeout_seconds = giant_squid_submitvis_timeout_seconds
+        self.api_timeout_seconds = api_timeout_seconds
+
+    def get_client(self) -> gs.MwaAsvoClient:
+        """Get the MWA ASVO client. Make it (and log in) if there is none yet.
+
+        Returns:
+            The client.
+
+        Raises:
+            MwaAsvoErrorApi: MWA_ASVO_API_KEY is not set, or the login failed.
+        """
+        with self.client_lock:
+            if self.client is None:
+                logger.info("Connecting to MWA ASVO...")
+                self.client = create_client(self.api_timeout_seconds)
+            return self.client
+
+    def _call(self, description: str, request):
+        """Send an MWA ASVO request with the client, with retries of transient errors.
+
+        If the error is an outage, record the time of the outage.
+
+        Args:
+            description: What the request is, for the log.
+            request: A function that takes the client and sends the request.
+
+        Returns:
+            What request returns.
+
+        Raises:
+            MwaAsvoApiError, MwaAsvoError: The request failed (see call_with_retry()).
+        """
+        try:
+            return call_with_retry(
+                description,
+                lambda: request(self.get_client()),
+                attempts=self.retry_attempts,
+                initial_wait_seconds=self.retry_initial_wait_seconds,
+                jitter_seconds=self.retry_jitter_seconds,
+            )
+        except (gs.MwaAsvoApiError, gs.MwaAsvoError) as e:
+            if is_outage(e):
+                self.mwa_asvo_outage_datetime = datetime.now().astimezone()
+            raise
 
     def does_request_exist(self, request_id: int) -> bool:
         """Check if a request ID is already being handled.
@@ -211,8 +300,49 @@ class MWAASVOHelper:
             logger.exception("get_in_progress_asvo_job_count() failed")
             return -1
 
+    def _submit(self, obs_id: int, allow_resubmit: bool) -> int:
+        """Submit a visibility download job, delivered to Acacia.
+
+        Args:
+            obs_id: The observation ID.
+            allow_resubmit: Submit the job even if an identical job is already completed.
+
+        Returns:
+            The Job ID of the new job.
+
+        Raises:
+            MwaAsvoApiError, MwaAsvoError: The submission failed.
+        """
+        params = gs.DownloadJobParams(obs_id, delivery=CALVIN_DELIVERY, allow_resubmit=allow_resubmit)
+        reply = self._call(f"{obs_id}: submit MWA ASVO job", lambda client: client.submit_download_job(params))
+        return reply.job_id
+
+    def _find_reusable_job_id(self, obs_id: int) -> int | None:
+        """Find an existing job of this observation that a new submission can use instead.
+
+        Args:
+            obs_id: The observation ID.
+
+        Returns:
+            The Job ID of the newest reusable job (see is_reusable_job()), or None.
+
+        Raises:
+            MwaAsvoApiError, MwaAsvoError: The job list request failed.
+        """
+        jobs_filter = gs.JobsFilter(obs_ids=[obs_id], job_types=[gs.JobType.Visibility])
+        jobs = self._call(f"{obs_id}: get MWA ASVO jobs of obs", lambda client: client.get_jobs(jobs_filter))
+
+        reusable = [job for job in jobs if is_reusable_job(job)]
+        if not reusable:
+            return None
+        return max(reusable, key=lambda job: job.created).job_id
+
     def submit_download_job(self, request_id: int, obs_id: int, bulk_request: bool) -> MWAASVOJob:
         """Submit an MWA ASVO download job and track it internally.
+
+        If MWA ASVO already has the same job (JOB_ALREADY_SUBMITTED), use that job if it
+        is in progress or ready. If it is not (for example, its download links have
+        expired), submit the job again with allow_resubmit.
 
         Args:
             request_id: The calibration solution request ID.
@@ -223,38 +353,30 @@ class MWAASVOHelper:
             A new MWAASVOJob instance with submission details.
 
         Raises:
-            GiantSquidMWAASVOOutageException: If MWA ASVO is in an outage.
-            GiantSquidException: If an error occurs during job submission.
+            MwaAsvoApiError, MwaAsvoError: The submission failed. Use mwa_asvo.errors to
+                find out if it is an outage or a transient error.
         """
         logger.info(f"{obs_id}: Submitting MWA ASVO job to download for request {request_id}")
 
         try:
-            stdout = run_giant_squid(
-                self.path_to_giant_squid_binary,
-                "submit-vis",
-                f"--delivery acacia {obs_id}",
-                self.giant_squid_submitvis_timeout_seconds,
-            )
-
-            # If submitted successfully, get the new job id from stdout
-            job_id: int = get_job_id_from_giant_squid_stdout(stdout)
-
+            job_id = self._submit(obs_id, allow_resubmit=False)
             logger.info(f"{obs_id}: MWA ASVO job {job_id} submitted successfully")
 
-        except GiantSquidJobAlreadyExistsException as already_exists_exception:
-            # Job already exists in queued, processing or ready state, get the job id
-            job_id = already_exists_exception.job_id
+        except (gs.MwaAsvoApiError, gs.MwaAsvoError) as e:
+            if not is_job_already_submitted(e):
+                raise
 
-            logger.info(f"{obs_id}: MWA ASVO job {job_id} already exists.")
-
-        except GiantSquidMWAASVOOutageException:
-            self.mwa_asvo_outage_datetime = datetime.now().astimezone()
-            # Re-raise this error
-            raise
-
-        except Exception:
-            # Some other error happened- update database as an error
-            raise
+            existing_job_id = self._find_reusable_job_id(obs_id)
+            if existing_job_id is not None:
+                job_id = existing_job_id
+                logger.info(f"{obs_id}: MWA ASVO job {job_id} already exists.")
+            else:
+                logger.info(
+                    f"{obs_id}: MWA ASVO has the same job, but it cannot be used (for example, it has"
+                    " expired). Submitting it again with allow_resubmit."
+                )
+                job_id = self._submit(obs_id, allow_resubmit=True)
+                logger.info(f"{obs_id}: MWA ASVO job {job_id} resubmitted successfully")
 
         # add a new job to be tracked
         job = MWAASVOJob(
@@ -271,69 +393,64 @@ class MWAASVOHelper:
         return job
 
     def update_all_job_status(self):
-        """Update the status of all tracked jobs using giant-squid list.
+        """Update the status of all tracked jobs from MWA ASVO.
 
-        Queries the MWA ASVO service for current job statuses and updates
-        internal state accordingly. Removes jobs no longer reported by the service.
+        Gets the tracked jobs from MWA ASVO and updates their state. Removes tracked
+        jobs that MWA ASVO no longer returns (the job list has the jobs of the last
+        30 days only).
 
         Raises:
-            GiantSquidMWAASVOOutageException: If MWA ASVO is in an outage.
-            GiantSquidException: If an error occurs during status update.
+            MwaAsvoApiError, MwaAsvoError: The job list request failed. Use
+                mwa_asvo.errors to find out if it is an outage or a transient error.
         """
-        # Get list of jobs with status info
-        try:
-            stdout = run_giant_squid(
-                self.path_to_giant_squid_binary,
-                "list",
-                "--json",
-                self.giant_squid_list_timeout_seconds,
-            )
-        except GiantSquidMWAASVOOutageException:
-            self.mwa_asvo_outage_datetime = datetime.now().astimezone()
-            # Re-raise this error
-            raise
+        with self.current_asvo_jobs_lock:
+            tracked_job_ids = sorted({job.job_id for job in self.current_asvo_jobs})
 
-        # Convert stdout into json
-        json_stdout = json.loads(stdout)
+        if not tracked_job_ids:
+            logger.debug("No MWA ASVO jobs are tracked, so there is nothing to update")
+            return
 
-        logger.debug(f"giant-squid list returned {len(json_stdout)} jobs")
+        jobs_filter = gs.JobsFilter(job_ids=tracked_job_ids)
+        asvo_jobs = self._call("get MWA ASVO jobs", lambda client: client.get_jobs(jobs_filter))
+
+        logger.debug(f"MWA ASVO returned {len(asvo_jobs)} of {len(tracked_job_ids)} tracked jobs")
 
         # We'll set all the jobs we see to this exact datetime so
         # we can figure out if one of our in memory jobs is no longer
-        # reported by giant-squid
+        # reported by MWA ASVO
         update_datetime = datetime.now().astimezone()
 
-        # Iterate through each job
-        for json_one_job in json_stdout:
-            # Extract the job_id, state and a download url (if status is Ready)
-            _obs_id, job_id, job_state, download_url = get_job_info_from_giant_squid_json(json_stdout, json_one_job)
+        for asvo_job in asvo_jobs:
+            download_url = get_acacia_download_url(asvo_job)
 
-            # Find the giant squid job in our in memory list
+            # Find the job in our in memory list
             with self.current_asvo_jobs_lock:
                 for job in self.current_asvo_jobs:
-                    if job.job_id == job_id:
+                    if job.job_id == asvo_job.job_id:
                         changed: bool = False
 
-                        if job.job_state != job_state:
-                            job.job_state = job_state
+                        if job.job_state != asvo_job.job_state or job.is_expired != asvo_job.is_expired:
+                            job.job_state = asvo_job.job_state
+                            job.is_expired = asvo_job.is_expired
                             changed = True
 
                         if download_url is not None and job.download_url != download_url:
                             job.download_url = download_url
                             changed = True
 
+                        job.error_text = asvo_job.error_text
+                        job.error_code = asvo_job.error_code
                         job.last_seen_datetime = update_datetime
 
                         if changed:
                             logger.info(
-                                f"{job}: updated - {job.job_state.value}"
+                                f"{job}: updated - {job.state_text()}"
                                 f"{'' if job.download_url is None else ' ' + job.download_url}"
                             )
-                        # break
                         # Do not break here because in theory there could be >1 request for this asvo job.
 
         # Finally, we need to check for any jobs in memory which were not seen anymore
-        # in giant squid
+        # in MWA ASVO
         #
         # TODO: hmm we may want to update the database to say it's failed?
         #
@@ -344,120 +461,10 @@ class MWAASVOHelper:
                     # We should log it and remove it
                     job.remove_from_list = True
                     logger.warning(
-                        f"{job}: removed - {job.job_state.value} {job.download_url} as it was no longer "
-                        f"seen by giant-squid-list. {update_datetime} vs {job.last_seen_datetime}"
+                        f"{job}: removed - {job.state_text()} {job.download_url} as it was no longer "
+                        f"returned by MWA ASVO. {update_datetime} vs {job.last_seen_datetime}"
                     )
 
             # This is the safest way to remove jobs from the list as it bypasses the classic python mutating
             # a list while iterating problem
             self.current_asvo_jobs = [j for j in self.current_asvo_jobs if not j.remove_from_list]
-
-
-def get_job_id_from_giant_squid_stdout(stdout: str) -> int:
-    """Extract the job ID from giant-squid submit-vis output.
-
-    Parses the stdout from a giant-squid submit-vis command to retrieve
-    the job ID, handling both new submissions and existing job scenarios.
-
-    Args:
-        stdout: The stdout output from giant-squid submit-vis.
-
-    Returns:
-        The newly created or existing job ID.
-
-    Raises:
-        GiantSquidOutputParseError: If no job ID can be found in the output.
-    """
-
-    # Output of successful submission is:
-    # 17:19:03 [INFO] Submitted obs_id as MWA ASVO job ID job_id
-    # 17:19:03 [INFO] Submitted 1 obs_ids for visibility download.
-    lines = stdout.splitlines()
-    for line in lines:
-        regex_match = re.search(r"as MWA ASVO job ID (\d+)", line)
-
-        if regex_match:
-            job_id_str = regex_match.group(1)
-
-            return int(job_id_str)
-
-    # Output of successful, but already existing job id is:
-    # 14:24:17 [WARN] Job already queued, processing or complete. Job Id: 10001610
-    regex_match = re.search(
-        r"Job already queued, processing or complete. Job Id: (\d+)",
-        stdout,
-        re.MULTILINE,
-    )
-
-    if regex_match:
-        job_id_str = regex_match.group(1)
-
-        return int(job_id_str)
-
-    # Try this too
-    # 12:08:08 [WARN] Job already running or complete. Job Id: 878060 ObsID: 1427464352
-    regex_match = re.search(
-        r"Job already running or complete. Job Id: (\d+) ObsId: (\d+)",
-        stdout,
-        re.MULTILINE,
-    )
-
-    if regex_match:
-        job_id_str = regex_match.group(1)
-
-        return int(job_id_str)
-
-    # No job_id was found, raise exception
-    raise GiantSquidOutputParseError(f"No Job Id could be found in the output from giant-squid: {stdout}")
-
-
-def get_job_info_from_giant_squid_json(stdout_json, json_for_one_job) -> tuple[int, int, MWAASVOJobState, str | None]:
-    """Extract job information from giant-squid list JSON output.
-
-    Parses a single job entry from the giant-squid list output. Note: MWA ASVO
-    returns inconsistent JSON formats where job state can be a string or dict.
-
-    Args:
-        stdout_json: The full JSON object output from giant-squid list.
-        json_for_one_job: The JSON object for the current job to parse.
-
-    Returns:
-        A tuple containing:
-        - obs_id (int): The observation ID.
-        - job_id (int): The job ID.
-        - job_state (MWAASVOJobState): The current job state.
-        - download_url (str|None): The download URL if state is Ready, None otherwise.
-
-    Raises:
-        GiantSquidOutputParseError: If the job status code is unrecognized.
-    """
-
-    job_id: int = int(json_for_one_job)
-    obs_id: int = int(stdout_json[json_for_one_job]["obsid"])
-    job_state: str = "Unknown"
-    job_state_json = stdout_json[json_for_one_job]["jobState"]
-
-    # Some job_state_json values are just strings, others are dicts!
-    if isinstance(job_state_json, str):
-        job_state = job_state_json
-    else:
-        # If it is a dict, get the first key- that will be the state
-        for key in job_state_json:
-            job_state = key
-            break
-
-    # See if the job status returned matches our enum
-    for state in MWAASVOJobState:
-        if job_state == state.value:
-            # We have a match on state
-            url = None
-
-            # Now get the download url if Ready
-            if state == MWAASVOJobState.Ready:
-                files_json = stdout_json[json_for_one_job]["files"]
-                url = files_json[0]["fileUrl"]
-
-            return obs_id, job_id, state, url
-
-    # Nothing matched
-    raise GiantSquidOutputParseError(f"{job_id}: giant-squid unknown job status code {job_state}.")
