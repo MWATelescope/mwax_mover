@@ -247,8 +247,9 @@ Status: **implemented**.
   `WSCLEAN_OUTPUT_SUFFIXES` (`-image.fits`, `-dirty.fits`, `-psf.fits`,
   `-residual.fits`, `-model.fits`).
 - Config `[wsclean]`: `enabled`, `binary_path`, `timeout`. Add the
-  section to `cfg/calvin_processor.cfg`, `cfg/calvin_processor_test.cfg`
-  and the test cfgs in `tests/data/mwax_calvin_processor/`.
+  section to `cfg/calvin_processor.cfg` (and to the local-only
+  `cfg/calvin_processor_test.cfg`, which is not in the repo) and the test cfgs
+  in `tests/data/mwax_calvin_processor/`.
 - `calvin/wsclean.py`:
   - Add a `WSCleanArgs` dataclass. In this phase it holds only the fixed
     args: `name`, `temp_dir`, `no_update_model_required`. Add
@@ -521,7 +522,7 @@ Status: **implemented.** The defaults are from a colleague's WSClean script.
   `parallel_deconvolution=1024`. They become `-parallel-gridding`, `-parallel-reordering` and
   `-parallel-deconvolution` on the WSClean command line. Each is a whole number of at least 1. A key that is
   not in the config is not given to WSClean (so an older config still works). The values are in
-  `cfg/calvin_processor.cfg` and `cfg/calvin_processor_test.cfg`.
+  `cfg/calvin_processor.cfg`.
 - **Image size and pixel scale, for each observation** (`calvin.wsclean.array_image_settings()`):
   - The centre coarse channel is the centre frequency divided by 1.28 MHz, rounded half up. This is the
     metafits `CENTCHAN`, and it is checked against `CENTCHAN` in every test metafits that mwalib can
