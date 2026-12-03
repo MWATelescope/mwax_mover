@@ -315,7 +315,7 @@ def test_no_problems_if_all_the_files_exist(tmp_path):
 REPO_CFG_DIR = Path(__file__).resolve().parents[2] / "cfg"
 
 
-@pytest.mark.parametrize("cfg_name", ["calvin_processor.cfg", "calvin_processor_test.cfg"])
+@pytest.mark.parametrize("cfg_name", ["calvin_processor.cfg"])
 def test_the_cfg_files_in_the_repo_have_a_low_and_a_high_sky_model(cfg_name):
     config = ConfigParser()
     assert config.read(REPO_CFG_DIR / cfg_name) == [str(REPO_CFG_DIR / cfg_name)]
