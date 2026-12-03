@@ -1,6 +1,6 @@
 [project]
 name = "mwax_mover"
-version = "2.2.0"
+version = "2.3.0"
 description = "A module to manage input, archiving and calibration for the MWAX correlator"
 readme = "README.md"
 requires-python = ">=3.14, <3.15"
@@ -25,6 +25,7 @@ dependencies = [
     "flask",
     "inotify",
     "matplotlib",
+    "mwa-giant-squid>=3.0.0,<3.1.0",
     "mwalib>=3.0.0",
     "numpy",
     "pandas",
@@ -130,7 +131,7 @@ testpaths = ["tests"]
 #    imports do not silently depend on that file continuing to exist.
 pythonpath = ["tests"]
 markers = [
-    "integration: requires network access or real external binaries (giant-squid, etc). Deselected by default; run with `pytest -m integration`.",
+    "integration: requires network access, real external binaries or an MWA ASVO API key. Deselected by default; run with `pytest -m integration`.",
 ]
 
 [tool.ty.environment]

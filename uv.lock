@@ -591,6 +591,18 @@ wheels = [
 ]
 
 [[package]]
+name = "mwa-giant-squid"
+version = "3.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/6c/60/11b22504b692108dcc232a8ff1ae3e798befd5b31c4726e25b280579d117/mwa_giant_squid-3.0.0.tar.gz", hash = "sha256:d8800545e97a4aaa8a7f74b7c74ae52c657f3145cbc32831dbc3912c41a38c8e", size = 533098, upload-time = "2026-12-02T05:25:15.876Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/28/ca/adcc73513c90a9e5c27548191fa5f9ab0a71a98b5832e84cd589bcb3da39/mwa_giant_squid-3.0.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:fafaa779ccf649168ba7d8e24c12a3b9d0759b30e5dd0bcc000c89f0906ad664", size = 2570630, upload-time = "2026-12-02T05:25:09.758Z" },
+    { url = "https://files.pythonhosted.org/packages/31/49/48b6ae0fc2f74b492ed7a2fb973e031b6768f1df6829c56beb234cfe3018/mwa_giant_squid-3.0.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:d49594fcff93ed265f9f65e28b33b0b04297897eff47e6704d0d8d040b4824bf", size = 2471828, upload-time = "2026-12-02T05:25:11.357Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/9d/95282159260753017bdecade34f28cd6823655eed3248ef2b8f05a467b99/mwa_giant_squid-3.0.0-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:51bf04a935675990cf005679fb76f8280bd9c0b7ad82cea0933d28664d03d0dc", size = 2955460, upload-time = "2026-12-02T05:25:12.733Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/e5/1ea62fcccdb4b591b59a3ac258077990a8726ec88c0c2016824b3303a907/mwa_giant_squid-3.0.0-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:fa5ee4748a358981d246c406c274f6551c48f4b74010e1854852040c6068ce3f", size = 3036403, upload-time = "2026-12-02T05:25:14.343Z" },
+]
+
+[[package]]
 name = "mwalib"
 version = "4.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -606,13 +618,14 @@ wheels = [
 
 [[package]]
 name = "mwax-mover"
-version = "2.2.0"
+version = "2.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "astropy" },
     { name = "flask" },
     { name = "inotify" },
     { name = "matplotlib" },
+    { name = "mwa-giant-squid" },
     { name = "mwalib" },
     { name = "numpy" },
     { name = "pandas" },
@@ -640,6 +653,7 @@ requires-dist = [
     { name = "flask" },
     { name = "inotify" },
     { name = "matplotlib" },
+    { name = "mwa-giant-squid", specifier = ">=3.0.0,<3.1.0" },
     { name = "mwalib", specifier = ">=3.0.0" },
     { name = "numpy" },
     { name = "pandas" },

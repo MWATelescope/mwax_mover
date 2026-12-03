@@ -31,11 +31,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import mwa_giant_squid as gs
+
 from mwax_mover import version
 from mwax_mover.calvin.pipeline import CalvinJobType
 from mwax_mover.calvin.slurm import count_slurm_asvo_jobs, create_sbatch_script, submit_sbatch
 from mwax_mover.constants import (
-    CONFIG_KEY_GIANT_SQUID_BINARY_PATH,
     CONFIG_KEY_LOG_LEVEL,
     DEFAULT_MWA_ASVO_WALL_TIME_SECS,
     DEFAULT_REALTIME_WALL_TIME_SECS,
@@ -64,8 +65,9 @@ from mwax_mover.db.calibration import (
     update_calibration_request_slurm_status,
 )
 from mwax_mover.db.handler import MWAXDBHandler
-from mwax_mover.mwa_asvo.giant_squid import GiantSquidMWAASVOOutageException
-from mwax_mover.mwa_asvo.jobs import MWAASVOHelper, MWAASVOJobState
+from mwax_mover.mwa_asvo.client import api_key_is_set, read_api_timeout_seconds
+from mwax_mover.mwa_asvo.errors import is_outage, is_transient
+from mwax_mover.mwa_asvo.jobs import MWAASVOHelper
 from mwax_mover.net.s3 import rclone_move
 from mwax_mover.processors.daemon import MWAXDaemon
 
@@ -252,9 +254,7 @@ class MWAXCalvinController(MWAXDaemon):
         # giant-squid
         self.cfg_gs_mwa_asvo_outage_check_seconds: int = 0
         self.cfg_gs_mwa_asvo_longest_wait_time_seconds: int = 0
-        self.cfg_gs_binary_path: str = ""
-        self.cfg_gs_list_timeout_seconds: int = 0
-        self.cfg_gs_submitvis_timeout_seconds: int = 0
+        self.cfg_gs_api_timeout_seconds: float = 0.0
 
         # Slurm walltime of the jobs we submit
         self.cfg_realtime_wall_time_secs: int = DEFAULT_REALTIME_WALL_TIME_SECS
@@ -852,9 +852,18 @@ class MWAXCalvinController(MWAXDaemon):
         with self.mwa_asvo_helper.current_asvo_jobs_lock:
             for job in self.mwa_asvo_helper.current_asvo_jobs:
                 if not job.download_slurm_job_submitted:
-                    if job.job_state == MWAASVOJobState.Error:
+                    error_message = None
+                    if job.job_state == gs.JobState.Error:
                         # MWA ASVO completed this job with error
-                        error_message = "MWA ASVO completed this job with an Error state"
+                        error_message = (
+                            "MWA ASVO completed this job with an Error state."
+                            f" Error code: {job.error_code}. Error: {job.error_text}"
+                        )
+                    elif job.job_state == gs.JobState.Completed and job.is_expired:
+                        # The download links expired before we submitted the job to SLURM
+                        error_message = "MWA ASVO completed this job, but its download links have expired"
+
+                    if error_message is not None:
                         logger.warning(f"{job}: {error_message}")
 
                         self.mwa_asvo_errors += 1
@@ -880,7 +889,7 @@ class MWAXCalvinController(MWAXDaemon):
                             logger.exception("Unable to update calibration_request table")
                             self.database_errors += 1
 
-                    elif job.job_state == MWAASVOJobState.Ready:
+                    elif job.is_ready():
                         try:
                             logger.debug(f"{job}: Submitting slurm job")
 
@@ -1073,9 +1082,9 @@ class MWAXCalvinController(MWAXDaemon):
         Returns:
             bool: True on successful adding of a job, False if any issue occurred (or job not needed to be added)
 
-        Raises:
-            GiantSquidMWAASVOOutageException: If MWA ASVO is experiencing an outage.
-            Exception: For other errors during job submission.
+        An MWA ASVO outage or a transient error (after its retries) does not fail the
+        request: the request is tried again in the next loop. Any other error fails
+        the request in the database.
         """
 
         if not self.mwa_asvo_helper.does_request_exist(request_id):
@@ -1105,14 +1114,23 @@ class MWAXCalvinController(MWAXDaemon):
                     self.database_errors += 1
                     return False
 
-            except GiantSquidMWAASVOOutageException:
-                # Handle me!
-                logger.warning(
-                    f"RequestID: {request_id} ObsID: {obs_id} Cannot submit new download job: MWA ASVO has an outage"
-                )
-                return False
-
             except Exception as e:
+                if is_outage(e):
+                    logger.warning(
+                        f"RequestID: {request_id} ObsID: {obs_id} Cannot submit new download job: MWA ASVO has an"
+                        f" outage: {e}"
+                    )
+                    return False
+
+                if is_transient(e):
+                    # The retries did not help. Do not fail the request: try it again next loop.
+                    logger.warning(
+                        f"RequestID: {request_id} ObsID: {obs_id} Cannot submit new download job: transient MWA"
+                        f" ASVO error. Will retry next loop. Error: {type(e).__name__}: {e}"
+                    )
+                    self.giant_squid_errors += 1
+                    return False
+
                 # Some other fatal error occurred, let's log it and update the db
                 error_message = f"Error submitting job for ObsID {obs_id} RequestID {request_id}."
                 logger.exception(error_message)
@@ -1136,24 +1154,21 @@ class MWAXCalvinController(MWAXDaemon):
     def mwa_asvo_update_tracked_jobs(self):
         """Update the status of all tracked MWA ASVO jobs.
 
-        Queries MWA ASVO via giant-squid to get the latest job statuses and
-        populates current_asvo_jobs with results.
+        Gets the latest job states from MWA ASVO and updates current_asvo_jobs.
         """
-        # Find out the status of all this user's jobs in MWA ASVO
-        # Get the job list from giant-squid, populating current_asvo_jobs
-        # If we find a job in giant-squid which we don't know about,
-        # DON'T include it in the list we track
+        # Find out the status of the jobs we track in MWA ASVO.
+        # A job in MWA ASVO which we don't know about is not tracked.
         if self.running:
             logger.debug("Getting latest MWA ASVO job statuses...")
             try:
                 self.mwa_asvo_helper.update_all_job_status()
 
-            except GiantSquidMWAASVOOutageException:
-                logger.warning("Cannot update MWA ASVO job states: MWA ASVO has an outage")
-
-            except Exception:
-                logger.exception("Error in update_all_job_status. Will retry next loop")
-                self.giant_squid_errors += 1
+            except Exception as e:
+                if is_outage(e):
+                    logger.warning(f"Cannot update MWA ASVO job states: MWA ASVO has an outage: {e}")
+                else:
+                    logger.exception("Error in update_all_job_status. Will retry next loop")
+                    self.giant_squid_errors += 1
 
     def initialise(
         self,
@@ -1263,26 +1278,17 @@ class MWAXCalvinController(MWAXDaemon):
             read_config(config, SECTION_GIANT_SQUID, "mwa_asvo_longest_wait_time_seconds")
         )
 
-        # Get the giant squid binary
-        self.cfg_gs_binary_path = read_config(
-            config,
-            SECTION_GIANT_SQUID,
-            CONFIG_KEY_GIANT_SQUID_BINARY_PATH,
-        )
-
-        if not os.path.exists(self.cfg_gs_binary_path):
-            logger.error(f"giant_squid_binary_path location  {self.cfg_gs_binary_path} does not exist. Quitting.")
+        # The giant-squid library reads the MWA ASVO API key from the environment
+        if not api_key_is_set():
+            logger.error(f"Environment variable {gs.ENV_MWA_ASVO_API_KEY} is not set. Quitting.")
             sys.exit(EXIT_FAILURE)
 
-        # How long do we wait for giant-squid to execute a list subcommand
-        self.cfg_gs_list_timeout_seconds = int(
-            read_config(config, SECTION_GIANT_SQUID, "giant_squid_list_timeout_seconds")
-        )
-
-        # How long do we wait for giant-squid to execute a submit-vis subcommand
-        self.cfg_gs_submitvis_timeout_seconds = int(
-            read_config(config, SECTION_GIANT_SQUID, "giant_squid_submitvis_timeout_seconds")
-        )
+        # The time limit for one MWA ASVO API request (list, submit)
+        try:
+            self.cfg_gs_api_timeout_seconds = read_api_timeout_seconds(config)
+        except ValueError as timeout_error:
+            logger.error(f"{timeout_error} Quitting.")
+            sys.exit(EXIT_FAILURE)
 
         #
         # plots upload section
@@ -1319,11 +1325,7 @@ class MWAXCalvinController(MWAXDaemon):
         )
 
         # Setup the MWA ASVO Helper
-        self.mwa_asvo_helper.initialise(
-            self.cfg_gs_binary_path,
-            self.cfg_gs_list_timeout_seconds,
-            self.cfg_gs_submitvis_timeout_seconds,
-        )
+        self.mwa_asvo_helper.initialise(self.cfg_gs_api_timeout_seconds)
 
     def during_sleep_interval(self) -> None:
         """Refresh the Slurm queue size at most once per SLURM_REFRESH_INTERVAL seconds.

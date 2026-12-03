@@ -464,7 +464,8 @@ initialise_from_command_line()
        ├─ read config (check_interval, script_path, oldest_cal_obs_id, giant-squid settings,
        │    plot-upload paths/interval)
        ├─ construct db_handler (connection pool not started yet)
-       └─ initialise MWAASVOHelper (giant-squid binary path + timeouts)
+       ├─ check MWA_ASVO_API_KEY is set (the giant-squid library reads it)
+       └─ initialise MWAASVOHelper (API timeout; the client logs in when first needed)
 
 start()
   ├─ start DB connection pool
@@ -486,12 +487,17 @@ start()
        │         └─ update DB with slurm_job_id
        ├─ for each mwa_asvo request:
        │    └─ mwa_asvo_add_new_asvo_job()
-       │         ├─ giant-squid submitvis → MWA ASVO (submit download job)
-       │         └─ update DB with asvo job_id
+       │         ├─ MwaAsvoClient.submit_download_job() → MWA ASVO (submit download job;
+       │         │    on JOB_ALREADY_SUBMITTED reuse the existing job, or resubmit)
+       │         ├─ update DB with asvo job_id
+       │         └─ outage or transient error (after retries): leave the request for the next
+       │              loop; any other error: fail the request in the DB
        ├─ mwa_asvo_update_tracked_jobs()
-       │    └─ giant-squid list → update in-memory job states
+       │    └─ MwaAsvoClient.get_jobs() → update in-memory job states
        └─ mwa_asvo_submit_ready_asvo_jobs_to_slurm()
-            └─ for jobs in Ready state: create_sbatch_script() + submit_sbatch() → SLURM
+            ├─ for jobs that are completed and not expired: create_sbatch_script() +
+            │    submit_sbatch() → SLURM
+            └─ for jobs in error, or completed but expired: fail the request in the DB
 ```
 
 ### mwax_calvin_controller Health Packet Format
@@ -560,7 +566,8 @@ start()  (runs once per SLURM job/obs_id -- request-ids is only ever used as
   │    the observation is still in progress)
   ├─ download visibility data, retrying up to a configured number of times:
   │    ├─ [if realtime]: rsync .fits files from all MWAX boxes
-  │    └─ [if mwa_asvo]: download + extract a tarball from the MWA ASVO URL
+  │    └─ [if mwa_asvo]: MwaAsvoClient.download_job() (keeps the tar, retries and
+  │         resumes a failing transfer), then extract the tarball
   ├─ [on repeated download failure]: update DB: mark download failed; stop
   │
   ├─ update DB: mark calibration started
@@ -690,11 +697,19 @@ rclone wrappers for S3-compatible remotes (Acacia, Banksia): `rclone_move()`, `r
 
 ### MWA ASVO (`mwa_asvo/`)
 
-**`mwa_asvo/giant_squid.py`**
-`run_giant_squid()` shells out to the `giant-squid` binary, retrying transient failures and raising a specific exception for a known ASVO outage or server-side error code. `extract_filename_from_mwa_asvo_signed_url()` pulls the filename out of an ASVO presigned download URL.
+MWA ASVO is used through the [giant-squid](https://github.com/MWATelescope/giant-squid) Python library (`mwa-giant-squid`, imported as `mwa_giant_squid`), not the `giant-squid` binary. The library reads the API key from the `MWA_ASVO_API_KEY` environment variable and caches the session in `$HOME/.mwa-asvo/tokens.json`. Errors are the library's typed exceptions; no output is parsed.
 
-**`mwa_asvo/jobs.py`** — `MWAASVOHelper`, `MWAASVOJob`, `MWAASVOJobState`
-Manages interaction with the MWA ASVO data download service via the `giant-squid` CLI (built on `mwa_asvo/giant_squid.py`'s lower-level wrapper). `MWAASVOJob` tracks a single download job including its state, request IDs, submission timestamp, and download URL. `MWAASVOHelper` maintains the list of in-flight jobs, calls `giant-squid submitvis` to submit new jobs, and calls `giant-squid list` to poll job states. Raises typed exceptions for outages (`GiantSquidMWAASVOOutageException`) and duplicate submissions (`GiantSquidJobAlreadyExistsException`).
+**`mwa_asvo/client.py`**
+`create_client()` makes an `MwaAsvoClient` (optionally with proxy environment variables set only while it is made). `call_with_retry()` sends a request again, with exponential backoff (4 attempts; waits of 10, 20 and 40 s plus jitter), when it fails with a transient error. `read_api_timeout_seconds()` reads `[giant squid] api_timeout_seconds`.
+
+**`mwa_asvo/errors.py`**
+Classifies the library's exceptions by their type and the server's `error_code`: `is_outage()` (`OUTAGE_IN_PROGRESS`, `EXT_SERVICE_UNAVAILABLE`), `is_transient()` (`DB_CONNECTION_FAILED`, `DB_QUERY_FAILED`, `INTERNAL_ERROR`, a request with no reply, or a non-MWA ASVO reply with HTTP 429 or 5xx) and `is_job_already_submitted()` (`JOB_ALREADY_SUBMITTED`).
+
+**`mwa_asvo/jobs.py`** — `MWAASVOHelper`, `MWAASVOJob`
+`MWAASVOJob` tracks a single download job including its state (`mwa_giant_squid.JobState`), request IDs, submission timestamp, and download URL. `MWAASVOHelper` maintains the list of in-flight jobs, submits new jobs with `submit_download_job()` and gets their states with `get_jobs()`. On `JOB_ALREADY_SUBMITTED` (which does not give the existing Job ID) it finds the existing job of the observation; if that job cannot be used (for example, its download links have expired) it submits the job again with `allow_resubmit`. An outage is recorded, so the controller stops sending requests for `mwa_asvo_outage_check_seconds`.
+
+**`mwa_asvo/signed_url.py`**
+`extract_filename_from_mwa_asvo_signed_url()` pulls the filename out of an ASVO presigned download URL. `parse_signed_url()` and `download_signed_url()` are used by `mwax_dl_conv_cal_image`.
 
 ### Archiving (`archive/`)
 

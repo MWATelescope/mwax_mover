@@ -24,6 +24,7 @@ from itertools import repeat
 from multiprocessing import Pool
 from subprocess import CalledProcessError
 
+import mwa_giant_squid as gs
 import mwalib
 from mwalib import MetafitsContext
 
@@ -61,7 +62,6 @@ from mwax_mover.calvin.solution_files import (
     upload_plot_files,
 )
 from mwax_mover.constants import (
-    CONFIG_KEY_GIANT_SQUID_BINARY_PATH,
     CONFIG_KEY_LOG_LEVEL,
     EXIT_FAILURE,
     IMAGES_DIR_SUFFIX,
@@ -72,7 +72,6 @@ from mwax_mover.constants import (
     SECONDS_PER_HOUR,
     SECTION_BIRLI,
     SECTION_DOWNLOADING,
-    SECTION_GIANT_SQUID,
     SECTION_HYPERDRIVE,
     SECTION_WSCLEAN,
     SECTION_MWAX_MOVER,
@@ -97,14 +96,14 @@ from mwax_mover.db.handler import MWAXDBHandler
 from mwax_mover.filesystem.files import extract_tar, remove_file
 from mwax_mover.filesystem.naming import get_data_files_with_hostname_for_obsid_from_webservice
 from mwax_mover.fits.metafits import download_metafits_file
-from mwax_mover.mwa_asvo.giant_squid import (
-    GiantSquidOutputParseError,
-    extract_filename_from_mwa_asvo_signed_url,
-    run_giant_squid,
-)
+from mwax_mover.mwa_asvo.client import ENV_HTTPS_PROXY, ENV_NO_PROXY, create_client, read_api_timeout_seconds
+from mwax_mover.mwa_asvo.signed_url import extract_filename_from_mwa_asvo_signed_url
 from mwax_mover.net.s3 import check_remote_file_exists, rclone_delete_file
 from mwax_mover.net.webservice import call_webservice
 from mwax_mover.processors.daemon import MWAXDaemon
+
+# [downloading] key: how long the giant-squid library retries a failing MWA ASVO download, in seconds.
+CONFIG_KEY_MWA_ASVO_DOWNLOAD_RETRY_SECONDS = "mwaasvo_download_retry_seconds"
 
 # Setup root logger
 handler = logging.StreamHandler()
@@ -189,8 +188,10 @@ class MWAXCalvinProcessor(MWAXDaemon):
         self.cfg_download_retries: int = 0
         self.cfg_download_retry_wait: int = 0
         self.cfg_download_realtime_file_timeout: int = 0
-        self.cfg_download_mwa_asvo_obs_timeout: int = 0
-        self.cfg_gs_binary_path: str = ""
+        self.cfg_download_mwa_asvo_retry_seconds: float = 0.0
+        self.cfg_gs_api_timeout_seconds: float = 0.0
+        # The MWA ASVO client. None until the first MWA ASVO download needs it.
+        self.mwa_asvo_client: gs.MwaAsvoClient | None = None
 
         # processing
         self.cfg_proc_job_input_path: str = (
@@ -879,6 +880,30 @@ class MWAXCalvinProcessor(MWAXDaemon):
                 "get_observation_file_list cancelled due to processor shutdown",
             )
 
+    def get_mwa_asvo_client(self) -> gs.MwaAsvoClient:
+        """Get the MWA ASVO client. Make it (and log in) if there is none yet.
+
+        The client's HTTP clients use the [downloading] https_proxy and no_proxy, so the
+        download goes via haproxy->mwacache->squid->Pawsey to use the 100G link, and the
+        MWA ASVO API calls do not. Only the client uses them: the rest of the process
+        (web service calls, rclone) does not.
+
+        Returns:
+            The client.
+
+        Raises:
+            MwaAsvoErrorApi: MWA_ASVO_API_KEY is not set, or the login failed.
+        """
+        if self.mwa_asvo_client is None:
+            self.mwa_asvo_client = create_client(
+                self.cfg_gs_api_timeout_seconds,
+                proxy_env_vars={
+                    ENV_HTTPS_PROXY: self.cfg_download_https_proxy,
+                    ENV_NO_PROXY: self.cfg_download_no_proxy,
+                },
+            )
+        return self.mwa_asvo_client
+
     def download_mwa_asvo_data(self) -> tuple[bool, str, bool]:
         """Download and extract MWA ASVO observation data from URL. The caller will try this X times.
 
@@ -891,8 +916,6 @@ class MWAXCalvinProcessor(MWAXDaemon):
         # Given the URL from command line args, download and untar the MWA ASVO data
         retry_this_download = True  # We only don't try again if the issue is unrecoverable- e.g. the download expired
         try:
-            stdout = ""
-
             # Determine what the filename will be
             tar_filename = extract_filename_from_mwa_asvo_signed_url(self.mwa_asvo_download_url)
             full_tar_filename = os.path.join(self.cfg_proc_job_input_path, tar_filename)
@@ -914,56 +937,45 @@ class MWAXCalvinProcessor(MWAXDaemon):
             # old was: cmdline = f'wget -q -O - "{self.mwa_asvo_download_url}"
             #   | tar -x -C {self.cfg_proc_job_input_path}'
             #
-            # Do the download
+            # Do the download. The library keeps the tar file (we extract it below),
+            # retries a failing transfer for cfg_download_mwa_asvo_retry_seconds and
+            # resumes a partial file. If the download fails, it raises an exception.
             #
             start_time = time.monotonic()
 
-            subcmd = "download"
-            args = f"--keep-tar {self.asvo_job_id} -d {self.cfg_proc_job_input_path}"
-            # On success we just return some stdout, otherwise an exception is raised
-            #
-            # See the [downloading] https_proxy/no_proxy comments in the .cfg
-            # file for why these are set.
-            stdout = run_giant_squid(
-                self.cfg_gs_binary_path,
-                subcmd,
-                args,
-                self.cfg_download_mwa_asvo_obs_timeout,
-                env_args={
-                    "HTTPS_PROXY": self.cfg_download_https_proxy,
-                    "NO_PROXY": self.cfg_download_no_proxy,
-                },
+            client = self.get_mwa_asvo_client()
+            options = gs.DownloadOptions(
+                self.cfg_proc_job_input_path,
+                keep_tar=True,
+                job_subdirectory=False,
+                retry_duration=self.cfg_download_mwa_asvo_retry_seconds,
             )
+            client.download_job(self.asvo_job_id, options)
             elapsed_seconds = time.monotonic() - start_time
 
-            # It's possible to have a successful run, but the obsid or jobid doesn't
-            # exist or some other problem. Let's check stdout. A success message looks
-            # like:
-            #   "08:19:20 [INFO] Job ID 1028014 (obsid: 1422444512) [1/1]:
-            #    Completed download of 1.4 MiB in 0.002 s (717.8 MiB/s)"
-            if "Completed download" in stdout:
-                file_size_bytes = os.stat(full_tar_filename).st_size
-                gbps = get_gbps(bytes_to_gigabytes(file_size_bytes), elapsed_seconds)
-                logger.info(
-                    f"{self.obs_id!s} Download of {full_tar_filename} complete."
-                    f" Size: {bytes_to_gigabytes(file_size_bytes):.1f} GB"
-                    f" Time: {elapsed_seconds:.1f}s"
-                    f" Rate: {gbps:.1f} Gbps"
-                )
-            elif f"Obsid {self.obs_id} wasn't found in your list of jobs" in stdout:
-                retry_this_download = False
-                raise GiantSquidOutputParseError(
-                    "The MWA ASVO job download has expired. This calibration request"
-                    " will be readded to the table and retried"
-                )
-            else:
-                # We didn't get that message, so something went wrong
-                raise GiantSquidOutputParseError("giant-squid returned success but file was not downloaded")
+            file_size_bytes = os.stat(full_tar_filename).st_size
+            gbps = get_gbps(bytes_to_gigabytes(file_size_bytes), elapsed_seconds)
+            logger.info(
+                f"{self.obs_id!s} Download of {full_tar_filename} complete."
+                f" Size: {bytes_to_gigabytes(file_size_bytes):.1f} GB"
+                f" Time: {elapsed_seconds:.1f}s"
+                f" Rate: {gbps:.1f} Gbps"
+            )
 
-        except Exception:
+        except (gs.MwaAsvoErrorJobExpired, gs.MwaAsvoErrorNoMwaAsvoJob) as e:
+            # The job has expired, or MWA ASVO does not have it. Downloading again cannot help.
             error_message = (
-                f"Failed to download observation {self.obs_id} from {self.mwa_asvo_download_url}."
-                f" Stdout from giant-squid: {stdout}"
+                f"Failed to download observation {self.obs_id} (MWA ASVO job {self.asvo_job_id}):"
+                " The MWA ASVO job download has expired. This calibration request"
+                f" will be readded to the table and retried. {type(e).__name__}: {e}"
+            )
+            logger.warning(error_message)
+            return False, error_message, False
+
+        except Exception as e:
+            error_message = (
+                f"Failed to download observation {self.obs_id} (MWA ASVO job {self.asvo_job_id})"
+                f" from {self.mwa_asvo_download_url}. {type(e).__name__}: {e}"
             )
             logger.exception(error_message)
             return False, error_message, retry_this_download
@@ -1400,13 +1412,21 @@ class MWAXCalvinProcessor(MWAXDaemon):
             self.cfg_download_realtime_file_timeout = int(
                 read_config(config, SECTION_DOWNLOADING, "realtime_download_file_timeout")
             )
-            # Attribute renamed for spelling consistency with the rest of the
-            # codebase (mwa_asvo, not mwaasvo/mwax_asvo) -- the config key
-            # itself is left as mwaasvo_download_obs_timeout for backwards
-            # compatibility with deployed .cfg files (see docs/CLEANUP.md 3.1).
-            self.cfg_download_mwa_asvo_obs_timeout = int(
-                read_config(config, SECTION_DOWNLOADING, "mwaasvo_download_obs_timeout")
+            # How long the giant-squid library retries a failing MWA ASVO download, in
+            # seconds (0: no retries). It resumes a partial file. Optional: the default
+            # is the library's DEFAULT_DOWNLOAD_RETRY_DURATION. The key keeps the
+            # mwaasvo_ prefix of the other keys of deployed .cfg files (docs/CLEANUP.md 3.1).
+            download_retry_seconds = read_optional_config(
+                config, SECTION_DOWNLOADING, CONFIG_KEY_MWA_ASVO_DOWNLOAD_RETRY_SECONDS
             )
+            self.cfg_download_mwa_asvo_retry_seconds = (
+                gs.DEFAULT_DOWNLOAD_RETRY_DURATION if download_retry_seconds is None else float(download_retry_seconds)
+            )
+            if self.cfg_download_mwa_asvo_retry_seconds < 0:
+                raise ValueError(
+                    f"[{SECTION_DOWNLOADING}] {CONFIG_KEY_MWA_ASVO_DOWNLOAD_RETRY_SECONDS} must not be negative,"
+                    f" not {download_retry_seconds}."
+                )
             # Routes MWA ASVO downloads via haproxy->mwacache->squid->Pawsey so they
             # can use the 100G link, while excluding ASVO's own authentication and
             # other API calls from that routing. New keys -- fall back to today's
@@ -1417,16 +1437,9 @@ class MWAXCalvinProcessor(MWAXDaemon):
             self.cfg_download_no_proxy = (
                 read_optional_config(config, SECTION_DOWNLOADING, "no_proxy") or "asvo.mwatelescope.org"
             )
-            # Get the giant squid binary
-            self.cfg_gs_binary_path = read_config(
-                config,
-                SECTION_GIANT_SQUID,
-                CONFIG_KEY_GIANT_SQUID_BINARY_PATH,
-            )
-
-            if not os.path.exists(self.cfg_gs_binary_path):
-                logger.error(f"giant_squid_binary_path location  {self.cfg_gs_binary_path} does not exist. Quitting.")
-                sys.exit(EXIT_FAILURE)
+            # The time limit for one MWA ASVO API request. In a download it is the
+            # longest wait for the next data, not a limit on the whole download.
+            self.cfg_gs_api_timeout_seconds = read_api_timeout_seconds(config)
 
             #
             # Birli
