@@ -291,7 +291,7 @@ def test_validate_rejects_a_parallel_option_below_one(key):
         args.validate()
 
 
-@pytest.mark.parametrize("cfg_name", ["calvin_processor.cfg", "calvin_processor_test.cfg"])
+@pytest.mark.parametrize("cfg_name", ["calvin_processor.cfg"])
 def test_the_cfg_files_in_the_repo_set_the_parallel_options(cfg_name):
     config = ConfigParser()
     assert config.read(REPO_CFG_DIR / cfg_name) == [str(REPO_CFG_DIR / cfg_name)]
@@ -332,7 +332,7 @@ def test_a_bad_image_size_is_named_in_the_error(reader, key, value):
         reader(_config(**{key: value}))
 
 
-@pytest.mark.parametrize("cfg_name", ["calvin_processor.cfg", "calvin_processor_test.cfg"])
+@pytest.mark.parametrize("cfg_name", ["calvin_processor.cfg"])
 def test_the_cfg_files_in_the_repo_set_the_image_sizes(cfg_name):
     config = ConfigParser()
     assert config.read(REPO_CFG_DIR / cfg_name) == [str(REPO_CFG_DIR / cfg_name)]

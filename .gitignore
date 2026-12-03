@@ -15,3 +15,7 @@ logs
 tests/data/1119683928/
 tests/data/1184928224/
 tests/data/index/1768401673707300/index.json
+
+# Local-only test configs (each developer keeps their own copy).
+cfg/calvin_controller_test.cfg
+cfg/calvin_processor_test.cfg
