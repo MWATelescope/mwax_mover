@@ -11,6 +11,9 @@ on:
   # for confirming a fix without pushing an empty commit.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # A new push to the same branch cancels an in-progress run for it. The test job
 # takes ~15 minutes, so without this a branch with several quick pushes queues
 # up runs that are already obsolete.
